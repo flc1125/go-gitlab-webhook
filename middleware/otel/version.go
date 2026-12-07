@@ -2,5 +2,5 @@ package otel
 
 // Version returns the middleware module version.
 func Version() string {
-	return "4.0.1"
+	return "4.0.2"
 }
