@@ -54,7 +54,6 @@ BASE_BRANCH=4.x
 VERSION=v4.1.0
 MODSET=stable
 RELEASE_BRANCH="release/$VERSION"
-PRERELEASE_BRANCH="prerelease_${MODSET}_${VERSION}"
 ```
 
 Check for existing tags:
@@ -67,7 +66,7 @@ A new release normally uses tags that do not exist yet. If a tag exists, determi
 
 ## 2. Understand the release model
 
-`versions.yaml` defines module sets and their versions. The `multimod` tool synchronizes version references and creates module tags.
+`versions.yaml` defines module sets and their versions. Make builds [`multimod`](https://github.com/flc1125/go-build-tools/blob/main/docs/multimod.md) from `github.com/flc1125/go-build-tools/cmd/multimod` to synchronize version references and create signed module tags. Configure Git for tag signing before step 7.
 
 The `stable` set contains:
 
@@ -84,8 +83,8 @@ The release sequence is:
 Update 4.x
   → Run make gorelease and choose the version
   → Create a release branch
-  → Update and commit versions.yaml
-  → Run prerelease and merge its generated commit
+  → Edit versions.yaml and run make prerelease
+  → Review and commit the changes on the release branch
   → Validate and open a release PR
   → Merge the PR into 4.x
   → Update 4.x
@@ -100,8 +99,8 @@ Update 4.x
 | --- | --- | --- |
 | `make gorelease` | Assess module release issues and API compatibility | None required |
 | `make verify-mods` | Verify module sets, versions, and inter-module dependency constraints | None required |
-| `make prerelease` | Generate and commit version updates | `MODSET=stable` |
-| `make add-tags` | Create local tags for a module set | `MODSET=stable`; optional `COMMIT` |
+| `make prerelease` | Apply version updates and tidy the release modules in the working tree | `MODSET=stable` |
+| `make add-tags` | Create signed local tags for a module set | `MODSET=stable`, optional `COMMIT` |
 | `make push-tags` | Push local tags matching a version | `TAG=v4.X.Y` |
 
 ## 3. Create a release branch
@@ -116,9 +115,9 @@ Collect the version configuration and generated updates on this branch, then mer
 
 > If the target version's configuration, both `Version()` functions, and the internal module dependency have already been updated and merged, as with the initial v4.0.0 migration preparation, continue with validation. There is no need to create duplicate version commits or an empty release PR. Set `PR_NUMBER` to the PR that merged those updates, skip PR creation, and use its merge commit in step 7.
 
-## 4. Update and commit the version configuration
+## 4. Set the release version
 
-Change the `stable` version in `versions.yaml`:
+In `versions.yaml`, change only the `stable` version to match `$VERSION`. Keep the module paths and exclusions unchanged.
 
 ```yaml
 module-sets:
@@ -132,58 +131,40 @@ excluded-modules:
   - github.com/flc1125/go-gitlab-webhook/internal/tools/v4
 ```
 
-Only change the version in this step; retain the existing module paths and lists.
-
-Review and commit it:
+Review the edit and leave it uncommitted for step 5.
 
 ```sh
 git diff -- versions.yaml
-git add versions.yaml
-git commit -m "chore(release): prepare $VERSION"
 ```
 
-**Commit before running `prerelease`**, which requires a clean working tree. The next step updates the modules' `Version()` functions and internal dependency version automatically.
+## 5. Apply and commit version updates
 
-## 5. Generate and merge version updates
-
-### Run release preparation
-
-```sh
-make prerelease MODSET="$MODSET"
-```
-
-This first runs `verify-mods`. Then `multimod`:
-
-1. Checks the working tree and target version tags.
-2. Updates each module's `version.go`.
-3. Updates references to modules in the set in `go.mod` files.
-4. Runs dependency cleanup.
-5. Commits the generated changes on `prerelease_stable_v4.X.Y`.
-6. Returns to the branch from which the command was run.
-
-Here, **`prerelease` means release preparation**. It does not add an RC suffix or create a GitHub prerelease.
-
-### Review the generated changes
-
-After the command finishes, you should be back on `release/v4.X.Y`:
+Confirm that you are on `$RELEASE_BRANCH` and that only `versions.yaml` has changed. The command writes directly to the current working tree.
 
 ```sh
 git status --short --branch
-git log --oneline HEAD.."$PRERELEASE_BRANCH"
-git diff HEAD.."$PRERELEASE_BRANCH"
+make prerelease MODSET="$MODSET"
 ```
 
-Expected updates include:
+`make prerelease` runs `verify-mods`, calls `multimod prerelease -m "$MODSET" --apply`, then runs `go mod tidy` in the core and OpenTelemetry modules. It leaves all changes uncommitted on the same branch. It does not create a branch, tag, or GitHub prerelease.
 
-- The core module's `Version()` returns the target version without the `v` prefix.
-- The OpenTelemetry module's `Version()` returns the same version.
-- The OpenTelemetry module requires the target version of the core module.
-- Any necessary `go.mod` and `go.sum` changes from dependency cleanup.
-
-Merge the generated commit into the release branch:
+Review the complete diff before committing.
 
 ```sh
-git merge --ff-only "$PRERELEASE_BRANCH"
+git status --short --branch
+git diff
+```
+
+Check that both `version.go` files return the target version without the `v` prefix and that `middleware/otel/go.mod` requires the core module at `$VERSION`. Review any additional `go.mod` or `go.sum` changes from dependency cleanup.
+
+Commit the configuration and version updates together on the release branch.
+
+```sh
+git add versions.yaml version.go go.mod go.sum \
+  middleware/otel/version.go middleware/otel/go.mod middleware/otel/go.sum
+git diff --cached --check
+git diff --cached --stat
+git commit -m "chore(release): prepare $VERSION"
 ```
 
 ## 6. Validate and open a release PR
@@ -435,28 +416,11 @@ This resolves the published versions without local `replace` directives and veri
 
 ## 11. Troubleshooting
 
-### Git reports a clean tree, but prerelease rejects it
+### Prerelease produces no version updates
 
-The tool may report:
+Check the `stable` version in `versions.yaml`, both `version.go` files, and `middleware/otel/go.mod`. Run `git tag --list "*$VERSION"` to check for existing tags. If both tags exist, `multimod` skips the set. If only one exists, it reports an error. Inspect the local and remote tags before retrying.
 
-```text
-VerifyWorkingTreeClean failed: working tree not clean
-```
-
-During a release, the Git library used by `multimod` did not honor local ignore rules in `.git/info/exclude` and treated those files as untracked.
-
-To resolve this:
-
-1. Identify the local files and ignore rules involved.
-2. Temporarily move the affected files outside the repository.
-3. Retry `make prerelease MODSET=stable`.
-4. Restore the files to their original locations whether the command succeeds or fails.
-
-These local files do not belong in the release commit.
-
-### Prerelease succeeds, but the current branch has no version updates
-
-The tool commits updates on `prerelease_<module set>_<version>`, such as `prerelease_stable_v4.1.0`, then returns to the original branch. Review and merge the generated branch as described in step 5.
+Running `multimod prerelease` directly defaults to a preview. Use `make prerelease MODSET="$MODSET"` to apply changes and tidy dependencies.
 
 ### Make ci reports an unclean working tree
 
